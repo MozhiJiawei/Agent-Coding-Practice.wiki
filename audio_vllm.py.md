@@ -264,6 +264,41 @@ def percentile(values, pct):
     return ordered[lower] * (1 - weight) + ordered[upper] * weight
 
 
+def run_warmup(audio_vllm, warmup_input_ids, max_output_tokens):
+    warmup_request_id = "warmup-0"
+    print("=" * 80)
+    print("Warmup Start")
+    print("=" * 80)
+    print(f"warmup_input_tokens: {len(warmup_input_ids)}")
+    print(f"warmup_max_output_tokens: {max_output_tokens}")
+
+    audio_vllm.add_request(
+        request_id=warmup_request_id,
+        llm_input_ids=warmup_input_ids,
+        max_tokens=max_output_tokens,
+        min_tokens=1,
+    )
+
+    warmup_start = time.perf_counter()
+    warmup_output_tokens = 0
+    while True:
+        response = audio_vllm.try_get_response(warmup_request_id)
+        if response is None:
+            time.sleep(0.001)
+            continue
+
+        _, finished = response
+        warmup_output_tokens += 1
+        if finished:
+            break
+
+    warmup_end = time.perf_counter()
+    print(f"warmup_output_tokens: {warmup_output_tokens}")
+    print(f"warmup_time: {warmup_end - warmup_start:.4f} s")
+    print("Warmup Finished")
+    print("=" * 80)
+
+
 def run_benchmark(audio_vllm, input_ids_list, request_rate, max_concurrency, total_requests, max_output_tokens):
     active_requests = {}
     completed_requests = []
@@ -399,11 +434,17 @@ def parse_args():
 if __name__ == '__main__':
     args = parse_args()
     audio_vllm = AudioVllm(args.model_path)
+    input_ids_list = build_input_ids_list()
 
     try:
+        run_warmup(
+            audio_vllm=audio_vllm,
+            warmup_input_ids=input_ids_list[0],
+            max_output_tokens=args.max_output_tokens,
+        )
         run_benchmark(
             audio_vllm=audio_vllm,
-            input_ids_list=build_input_ids_list(),
+            input_ids_list=input_ids_list,
             request_rate=args.request_rate,
             max_concurrency=args.max_concurrency,
             total_requests=args.total_requests,
