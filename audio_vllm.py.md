@@ -3,6 +3,7 @@ from typing import List
 from dataclasses import dataclass
 import argparse
 import statistics
+import logging
 
 from vllm import RequestOutput
 from vllm import LLMEngine, EngineArgs, SamplingParams
@@ -12,7 +13,7 @@ import threading
 import time
 import asyncio
 
-from src.util.logger import logger
+logger = logging.getLogger(__name__)
 
 class AudioVllm:
     def __init__(self, model_path, eos_token_id=151645):
