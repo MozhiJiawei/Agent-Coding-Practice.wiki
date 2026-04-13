@@ -26,8 +26,8 @@ class AudioVllm:
             # enforce_eager=True,
             dtype="float16",
             skip_tokenizer_init=True,
-            additional_config={"ascend_compilation_config": {"fuse_norm_quant": False}},
-            compilation_config=compilation_config,
+            # additional_config={"ascend_compilation_config": {"fuse_norm_quant": False}},
+            # compilation_config=compilation_config,
             gpu_memory_utilization=0.5,
         )
         self.llm = LLMEngine.from_engine_args(engine_args)
