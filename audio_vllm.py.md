@@ -44,6 +44,7 @@ class AudioVllm:
         self.vllm_output_queue = {}
 
         self.lock = threading.Lock()
+        self._has_pending_request = threading.Event()
 
         # Start the background polling thread
         self._running = True
@@ -53,11 +54,22 @@ class AudioVllm:
     def _poll_loop(self):
         """Background thread: continuously call llm.step() and dispatch outputs."""
         while self._running:
+            if not self._has_pending_request.wait(timeout=0.01):
+                continue
+
             with self.lock:
+                if not self.vllm_output_queue:
+                    self._has_pending_request.clear()
+                    continue
+
                 request_outputs: List[RequestOutput] = self.llm.step()
                 for request_output in request_outputs:
                     if request_output.request_id in self.vllm_output_queue:
                         self.vllm_output_queue[request_output.request_id].put(request_output)
+
+                if not self.vllm_output_queue:
+                    self._has_pending_request.clear()
+
             time.sleep(0.001)  # Avoid busy spinning on CPU
 
     def add_request(self, request_id: str, llm_input_ids: list, top_k=5, top_p=0.5, temp=0.3, max_tokens=1, min_tokens=1):
@@ -74,8 +86,9 @@ class AudioVllm:
         inputs = TokensPrompt(prompt_token_ids=llm_input_ids)
 
         with self.lock:
-            self.llm.add_request(request_id, prompt=inputs, params=sampling_params)
             self.vllm_output_queue[request_id] = queue.Queue()
+            self.llm.add_request(request_id, prompt=inputs, params=sampling_params)
+            self._has_pending_request.set()
 
     async def get_stream_response(self, request_id: str):
         """Asynchronously get a streaming response."""
@@ -95,6 +108,8 @@ class AudioVllm:
                 if finished:
                     with self.lock:
                         self.vllm_output_queue.pop(request_id, None)
+                        if not self.vllm_output_queue:
+                            self._has_pending_request.clear()
 
                 return top_ids, finished
             except queue.Empty:
@@ -117,43 +132,35 @@ class AudioVllm:
         if finished:
             with self.lock:
                 self.vllm_output_queue.pop(request_id, None)
+                if not self.vllm_output_queue:
+                    self._has_pending_request.clear()
 
         return top_ids, finished
 
     def stop(self):
         """Stop the background polling thread."""
         self._running = False
+        self._has_pending_request.set()
         if self._poll_thread.is_alive():
             self._poll_thread.join(timeout=1)
 
     def stream_query(self, request_id: str, llm_input_ids: list, top_k=5, top_p=0.5, temp=0.3):
         # logger.info(f"stream_query request_id: {request_id}, input ids: {llm_input_ids}")
-
-        sampling_params = SamplingParams(
-            temperature=temp,
-            top_p=top_p,
+        self.add_request(
+            request_id=request_id,
+            llm_input_ids=llm_input_ids,
             top_k=top_k,
-            stop_token_ids=self.eos_token_ids,
-            min_tokens=1,
+            top_p=top_p,
+            temp=temp,
             max_tokens=1,
-            logprobs=10,
+            min_tokens=1,
         )
-        inputs = TokensPrompt(prompt_token_ids=llm_input_ids)
-
-        with self.lock:
-            self.llm.add_request(request_id, prompt=inputs, params=sampling_params)
-            self.vllm_output_queue[request_id] = queue.Queue()
 
         start = time.time()
         while True:
-            with self.lock:
-                if self.vllm_output_queue[request_id].empty() is True:
-                    request_outputs: List[RequestOutput] = self.llm.step()
-                    for request_output in request_outputs:
-                        self.vllm_output_queue[request_output.request_id].put(request_output)
-            if self.vllm_output_queue[request_id].empty() is False:
-                request_output = self.vllm_output_queue[request_id].get()
-                top_ids = list(request_output.outputs[0].token_ids)[-1]
+            response = self.try_get_response(request_id)
+            if response is not None:
+                top_ids, finished = response
 
                 # ---------- Optional: print the logprob of the current token ----------
                 # if request_output.outputs[0].logprobs is not None:
@@ -170,15 +177,15 @@ class AudioVllm:
                 #     logger.info(f'Step token: {top_ids}, logprob: None (logprobs not requested)')
                 # -------------------------------------------------
 
-                yield top_ids, request_output.finished
-                logger.info(f'vllm step cost {time.time() - start} seconds, request_id: {request_id}, token: {top_ids}, finished: {request_output.finished}')
+                yield top_ids, finished
+                logger.info(f'vllm step cost {time.time() - start} seconds, request_id: {request_id}, token: {top_ids}, finished: {finished}')
                 start = time.time()
-                if request_output.finished:
+                if finished:
                     logger.info(f'vllm step request_id: {request_id}, token: {top_ids}, inference finished')
                     break
-
-        with self.lock:
-            self.vllm_output_queue.pop(request_id)
+            time.sleep(0.001)
+            if not self.vllm_output_queue:
+                self._has_pending_request.clear()
 
 
 @dataclass
