@@ -36,23 +36,23 @@ class AudioVllm:
 
         self.lock = threading.Lock()
 
-        # 启动后台轮询线程
+        # Start the background polling thread
         self._running = True
         self._poll_thread = threading.Thread(target=self._poll_loop, daemon=True)
         self._poll_thread.start()
 
     def _poll_loop(self):
-        """后台线程：持续调用 llm.step() 并分发输出到对应队列"""
+        """Background thread: continuously call llm.step() and dispatch outputs."""
         while self._running:
             with self.lock:
                 request_outputs: List[RequestOutput] = self.llm.step()
                 for request_output in request_outputs:
                     if request_output.request_id in self.vllm_output_queue:
                         self.vllm_output_queue[request_output.request_id].put(request_output)
-            time.sleep(0.001)  # 避免空转占用CPU
+            time.sleep(0.001)  # Avoid busy spinning on CPU
 
     def add_request(self, request_id: str, llm_input_ids: list, top_k=5, top_p=0.5, temp=0.3, max_tokens=1, min_tokens=1):
-        """添加一个新的请求到 vLLM 引擎"""
+        """Add a new request to the vLLM engine."""
         sampling_params = SamplingParams(
             temperature=temp,
             top_p=top_p,
@@ -69,13 +69,13 @@ class AudioVllm:
             self.vllm_output_queue[request_id] = queue.Queue()
 
     async def get_stream_response(self, request_id: str):
-        """异步获取流式响应"""
+        """Asynchronously get a streaming response."""
         if request_id not in self.vllm_output_queue:
             raise ValueError(f"Request ID {request_id} not found")
 
         q = self.vllm_output_queue[request_id]
 
-        # 异步等待直到有输出
+        # Wait asynchronously until output is available
         while True:
             try:
                 request_output = q.get_nowait()
@@ -92,7 +92,7 @@ class AudioVllm:
                 await asyncio.sleep(0.001)
 
     def try_get_response(self, request_id: str):
-        """非阻塞获取流式响应；无输出时返回 None"""
+        """Non-blocking streaming response fetch; returns None when no output is available."""
         if request_id not in self.vllm_output_queue:
             return None
 
@@ -112,7 +112,7 @@ class AudioVllm:
         return top_ids, finished
 
     def stop(self):
-        """停止后台轮询线程"""
+        """Stop the background polling thread."""
         self._running = False
         if self._poll_thread.is_alive():
             self._poll_thread.join(timeout=1)
@@ -146,17 +146,17 @@ class AudioVllm:
                 request_output = self.vllm_output_queue[request_id].get()
                 top_ids = list(request_output.outputs[0].token_ids)[-1]
 
-                # ---------- 新增：打印当前 token 的对数概率 ----------
+                # ---------- Optional: print the logprob of the current token ----------
                 # if request_output.outputs[0].logprobs is not None:
-                #     # 获取最后一步的 logprobs 字典
+                #     # Get the logprobs dictionary for the last decoding step
                 #     last_logprobs = request_output.outputs[0].logprobs[-1]
-                #     # 提取当前生成的 token 的 logprob
-                #     logger.info(f"选中token: {top_ids}")
-                #     print(f"选中token: {top_ids}")
+                #     # Extract the logprob of the selected token
+                #     logger.info(f"selected token: {top_ids}")
+                #     print(f"selected token: {top_ids}")
                 #     for token_id, logprob in last_logprobs.items():
                 #         import math
-                #         logger.info(f'可能token: {token_id}, rank: {logprob.rank}, logprob: {math.exp(logprob.logprob)}')
-                #         print(f'可能token: {token_id}, rank: {logprob.rank}, logprob: {math.exp(logprob.logprob)}')
+                #         logger.info(f'candidate token: {token_id}, rank: {logprob.rank}, prob: {math.exp(logprob.logprob)}')
+                #         print(f'candidate token: {token_id}, rank: {logprob.rank}, prob: {math.exp(logprob.logprob)}')
                 # else:
                 #     logger.info(f'Step token: {top_ids}, logprob: None (logprobs not requested)')
                 # -------------------------------------------------
@@ -165,7 +165,7 @@ class AudioVllm:
                 logger.info(f'vllm step cost {time.time() - start} seconds, request_id: {request_id}, token: {top_ids}, finished: {request_output.finished}')
                 start = time.time()
                 if request_output.finished:
-                    logger.info(f'vllm step request_id: {request_id}, token: {top_ids} LLM推理结束')
+                    logger.info(f'vllm step request_id: {request_id}, token: {top_ids}, inference finished')
                     break
 
         with self.lock:
@@ -401,31 +401,31 @@ def parse_args():
     parser.add_argument(
         "--model-path",
         default="../../../models/Qwen2.5-0.5B-Instruct-with-audio-tokens",
-        help="模型路径",
+        help="Model path",
     )
     parser.add_argument(
         "--request-rate",
         type=float,
         default=5.0,
-        help="请求发送速率（req/s），小于等于 0 表示不限速，尽快发满并发",
+        help="Request launch rate in req/s. Values <= 0 mean unlimited rate and fill concurrency as fast as possible.",
     )
     parser.add_argument(
         "--max-concurrency",
         type=int,
         default=10,
-        help="最大并发请求数",
+        help="Maximum number of concurrent requests",
     )
     parser.add_argument(
         "--total-requests",
         type=int,
         default=100,
-        help="总请求数",
+        help="Total number of requests to send",
     )
     parser.add_argument(
         "--max-output-tokens",
         type=int,
         default=16,
-        help="每个请求最多生成多少 token；大于 1 时可统计 TPOT",
+        help="Maximum generated tokens per request. Use a value greater than 1 to measure TPOT.",
     )
     return parser.parse_args()
 
