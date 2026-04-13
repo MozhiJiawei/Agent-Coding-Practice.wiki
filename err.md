@@ -47,3 +47,10 @@ OSError: Repo id must be in the form 'repo_name' or 'namespace/repo_name': './mo
 [ERROR] 2026-04-13-13:06:51 (PID:75670, Device:-1, RankID:-1) ERR99999 UNKNOWN applicaiton exception
 sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
 [root@localhost test]# 
+
+
+sed -n '1,80p' test_llm_ljw.py
+sed -n '420,470p' test_llm_ljw.py
+pwd
+ls -l ./models/Qwen2.5-0.5B-Instruct-with-audio-tokens
+ls -l ./models/Qwen2.5-0.5B-Instruct-with-audio-tokens/config.json
