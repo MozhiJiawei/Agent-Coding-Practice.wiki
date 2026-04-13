@@ -1,5 +1,8 @@
 import queue
 from typing import List
+from dataclasses import dataclass
+import argparse
+import statistics
 
 from vllm import RequestOutput
 from vllm import LLMEngine, EngineArgs, SamplingParams
@@ -48,15 +51,15 @@ class AudioVllm:
                         self.vllm_output_queue[request_output.request_id].put(request_output)
             time.sleep(0.001)  # 避免空转占用CPU
 
-    def add_request(self, request_id: str, llm_input_ids: list, top_k=5, top_p=0.5, temp=0.3):
+    def add_request(self, request_id: str, llm_input_ids: list, top_k=5, top_p=0.5, temp=0.3, max_tokens=1, min_tokens=1):
         """添加一个新的请求到 vLLM 引擎"""
         sampling_params = SamplingParams(
             temperature=temp,
             top_p=top_p,
             top_k=top_k,
             stop_token_ids=self.eos_token_ids,
-            min_tokens=1,
-            max_tokens=1,
+            min_tokens=min_tokens,
+            max_tokens=max_tokens,
             logprobs=10,
         )
         inputs = TokensPrompt(prompt_token_ids=llm_input_ids)
@@ -87,6 +90,26 @@ class AudioVllm:
                 return top_ids, finished
             except queue.Empty:
                 await asyncio.sleep(0.001)
+
+    def try_get_response(self, request_id: str):
+        """非阻塞获取流式响应；无输出时返回 None"""
+        if request_id not in self.vllm_output_queue:
+            return None
+
+        q = self.vllm_output_queue[request_id]
+        try:
+            request_output = q.get_nowait()
+        except queue.Empty:
+            return None
+
+        top_ids = list(request_output.outputs[0].token_ids)[-1]
+        finished = request_output.finished
+
+        if finished:
+            with self.lock:
+                self.vllm_output_queue.pop(request_id, None)
+
+        return top_ids, finished
 
     def stop(self):
         """停止后台轮询线程"""
@@ -149,12 +172,36 @@ class AudioVllm:
             self.vllm_output_queue.pop(request_id)
 
 
+@dataclass
+class RequestMetrics:
+    request_id: str
+    input_tokens: int
+    start_time: float
+    first_token_time: float = 0.0
+    end_time: float = 0.0
+    output_tokens: int = 0
 
-if __name__ == '__main__':
-    model_path = "../../../models/Qwen2.5-0.5B-Instruct-with-audio-tokens"
-    audio_vllm = AudioVllm(model_path)
+    @property
+    def ttft(self) -> float:
+        if self.first_token_time == 0.0:
+            return 0.0
+        return self.first_token_time - self.start_time
 
-    input_ids_list = [
+    @property
+    def decode_time(self) -> float:
+        if self.first_token_time == 0.0 or self.end_time == 0.0:
+            return 0.0
+        return max(0.0, self.end_time - self.first_token_time)
+
+    @property
+    def tpot(self) -> float:
+        if self.output_tokens <= 1:
+            return 0.0
+        return self.decode_time / (self.output_tokens - 1)
+
+
+def build_input_ids_list():
+    return [
         [151644, 8948, 198, 2610, 525, 264, 7988, 15235, 17847, 369, 8806, 9471, 13, 1446, 1184, 311, 6468, 279, 3897,
          1467, 2701, 279, 7600, 13, 151645, 198, 151644, 872, 198, 54974, 25, 67201, 279, 2701, 1467, 438, 3738, 13,
          715, 1318, 25, 38433, 230, 19403, 9370, 102439, 104719, 715, 151645, 198, 151644, 77091, 198, 151683, 156357,
@@ -203,7 +250,164 @@ if __name__ == '__main__':
          165798, 163189, 162035, 163217, 156825, 153162, 159876, 152644],
     ]
 
-    for i, llm_input_ids in enumerate(input_ids_list):
-        output_tokens = []
-        for token in audio_vllm.stream_query(str(i), llm_input_ids):
-            output_tokens.append(token)
+
+def percentile(values, pct):
+    if not values:
+        return 0.0
+    if len(values) == 1:
+        return values[0]
+    ordered = sorted(values)
+    index = (len(ordered) - 1) * pct
+    lower = int(index)
+    upper = min(lower + 1, len(ordered) - 1)
+    weight = index - lower
+    return ordered[lower] * (1 - weight) + ordered[upper] * weight
+
+
+def run_benchmark(audio_vllm, input_ids_list, request_rate, max_concurrency, total_requests, max_output_tokens):
+    active_requests = {}
+    completed_requests = []
+
+    launched = 0
+    next_launch_time = time.perf_counter()
+    launch_interval = 0.0 if request_rate <= 0 else 1.0 / request_rate
+    benchmark_start = time.perf_counter()
+
+    while launched < total_requests or active_requests:
+        now = time.perf_counter()
+
+        while launched < total_requests and len(active_requests) < max_concurrency and now >= next_launch_time:
+            request_id = f"req-{launched}"
+            llm_input_ids = input_ids_list[launched % len(input_ids_list)]
+            start_time = time.perf_counter()
+
+            audio_vllm.add_request(
+                request_id=request_id,
+                llm_input_ids=llm_input_ids,
+                max_tokens=max_output_tokens,
+                min_tokens=1,
+            )
+            active_requests[request_id] = RequestMetrics(
+                request_id=request_id,
+                input_tokens=len(llm_input_ids),
+                start_time=start_time,
+            )
+            launched += 1
+            next_launch_time = next_launch_time + launch_interval if request_rate > 0 else time.perf_counter()
+            now = time.perf_counter()
+
+        finished_request_ids = []
+        for request_id, metrics in list(active_requests.items()):
+            response = audio_vllm.try_get_response(request_id)
+            if response is None:
+                continue
+
+            _, finished = response
+            current_time = time.perf_counter()
+
+            metrics.output_tokens += 1
+            if metrics.first_token_time == 0.0:
+                metrics.first_token_time = current_time
+
+            if finished:
+                metrics.end_time = current_time
+                completed_requests.append(metrics)
+                finished_request_ids.append(request_id)
+
+        for request_id in finished_request_ids:
+            active_requests.pop(request_id, None)
+
+        if launched < total_requests or active_requests:
+            time.sleep(0.001)
+
+    benchmark_end = time.perf_counter()
+    total_time = benchmark_end - benchmark_start
+
+    ttfts = [item.ttft for item in completed_requests if item.first_token_time > 0]
+    tpots = [item.tpot for item in completed_requests if item.output_tokens > 1]
+    total_input_tokens = sum(item.input_tokens for item in completed_requests)
+    total_output_tokens = sum(item.output_tokens for item in completed_requests)
+
+    print("=" * 80)
+    print("Benchmark Summary")
+    print("=" * 80)
+    print(f"configured_request_rate: {request_rate:.2f} req/s")
+    print(f"configured_max_concurrency: {max_concurrency}")
+    print(f"configured_total_requests: {total_requests}")
+    print(f"configured_max_output_tokens: {max_output_tokens}")
+    print(f"completed_requests: {len(completed_requests)}")
+    print(f"end_to_end_time: {total_time:.4f} s")
+    if ttfts:
+        print(
+            "TTFT: "
+            f"avg={statistics.mean(ttfts):.4f} s, "
+            f"p50={percentile(ttfts, 0.5):.4f} s, "
+            f"p95={percentile(ttfts, 0.95):.4f} s"
+        )
+    else:
+        print("TTFT: no data")
+
+    if tpots:
+        print(
+            "TPOT: "
+            f"avg={statistics.mean(tpots):.4f} s/token, "
+            f"p50={percentile(tpots, 0.5):.4f} s/token, "
+            f"p95={percentile(tpots, 0.95):.4f} s/token"
+        )
+    else:
+        print("TPOT: no data (set --max-output-tokens > 1 to measure decode latency)")
+
+    print(f"input_token_throughput: {total_input_tokens / total_time:.4f} tokens/s")
+    print(f"output_token_throughput: {total_output_tokens / total_time:.4f} tokens/s")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="vLLM add_request benchmark")
+    parser.add_argument(
+        "--model-path",
+        default="../../../models/Qwen2.5-0.5B-Instruct-with-audio-tokens",
+        help="模型路径",
+    )
+    parser.add_argument(
+        "--request-rate",
+        type=float,
+        default=5.0,
+        help="请求发送速率（req/s），小于等于 0 表示不限速，尽快发满并发",
+    )
+    parser.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=10,
+        help="最大并发请求数",
+    )
+    parser.add_argument(
+        "--total-requests",
+        type=int,
+        default=100,
+        help="总请求数",
+    )
+    parser.add_argument(
+        "--max-output-tokens",
+        type=int,
+        default=16,
+        help="每个请求最多生成多少 token；大于 1 时可统计 TPOT",
+    )
+    return parser.parse_args()
+
+
+
+if __name__ == '__main__':
+    args = parse_args()
+    audio_vllm = AudioVllm(args.model_path)
+
+    try:
+        run_benchmark(
+            audio_vllm=audio_vllm,
+            input_ids_list=build_input_ids_list(),
+            request_rate=args.request_rate,
+            max_concurrency=args.max_concurrency,
+            total_requests=args.total_requests,
+            max_output_tokens=args.max_output_tokens,
+        )
+    finally:
+        audio_vllm.stop()
