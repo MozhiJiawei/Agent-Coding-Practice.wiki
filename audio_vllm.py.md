@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import argparse
 import statistics
 import logging
+import os
 
 from vllm import RequestOutput
 from vllm import LLMEngine, EngineArgs, SamplingParams
@@ -15,13 +16,23 @@ import asyncio
 
 logger = logging.getLogger(__name__)
 
+
+def resolve_model_path(model_path: str) -> str:
+    """Prefer an absolute local model path when the target exists on disk."""
+    expanded_path = os.path.expanduser(model_path)
+    absolute_path = os.path.abspath(expanded_path)
+    if os.path.exists(absolute_path):
+        return absolute_path
+    return model_path
+
 class AudioVllm:
     def __init__(self, model_path, eos_token_id=151645):
+        resolved_model_path = resolve_model_path(model_path)
         # compilation_config = CompilationConfig(custom_ops=["none", "+rms_norm", "+rotary_embedding"])
         # compilation_config = CompilationConfig(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY, cudagraph_capture_sizes=[1])
         compilation_config = CompilationConfig(cudagraph_mode=CUDAGraphMode.FULL, cudagraph_capture_sizes=[6])
         engine_args = EngineArgs(
-            model=model_path,
+            model=resolved_model_path,
             tensor_parallel_size=1,
             # enforce_eager=True,
             dtype="float16",
@@ -30,6 +41,7 @@ class AudioVllm:
             # compilation_config=compilation_config,
             gpu_memory_utilization=0.5,
         )
+        logger.info("Loading model from %s", resolved_model_path)
         self.llm = LLMEngine.from_engine_args(engine_args)
         self.eos_token_ids = [eos_token_id]
 
@@ -401,7 +413,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description="vLLM add_request benchmark")
     parser.add_argument(
         "--model-path",
-        default="../../../models/Qwen2.5-0.5B-Instruct-with-audio-tokens",
+        default="./models/Qwen2.5-0.5B-Instruct-with-audio-tokens",
         help="Model path",
     )
     parser.add_argument(
