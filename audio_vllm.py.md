@@ -8,7 +8,6 @@ import os
 
 from vllm import RequestOutput
 from vllm import LLMEngine, EngineArgs, SamplingParams
-from vllm.config import CompilationConfig, CUDAGraphMode
 from vllm.inputs import TokensPrompt
 import threading
 import time
@@ -28,17 +27,14 @@ def resolve_model_path(model_path: str) -> str:
 class AudioVllm:
     def __init__(self, model_path, eos_token_id=151645):
         resolved_model_path = resolve_model_path(model_path)
-        # compilation_config = CompilationConfig(custom_ops=["none", "+rms_norm", "+rotary_embedding"])
-        # compilation_config = CompilationConfig(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY, cudagraph_capture_sizes=[1])
-        compilation_config = CompilationConfig(cudagraph_mode=CUDAGraphMode.FULL, cudagraph_capture_sizes=[6])
         engine_args = EngineArgs(
             model=resolved_model_path,
             tensor_parallel_size=1,
-            # enforce_eager=True,
+            # Ascend on this model is stable in eager mode. Letting vLLM compile
+            # here can trigger the dynamic quant fusion path and fail at startup.
+            enforce_eager=True,
             dtype="float16",
             skip_tokenizer_init=True,
-            # additional_config={"ascend_compilation_config": {"fuse_norm_quant": False}},
-            # compilation_config=compilation_config,
             gpu_memory_utilization=0.5,
         )
         logger.info("Loading model from %s", resolved_model_path)
@@ -413,7 +409,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description="vLLM add_request benchmark")
     parser.add_argument(
         "--model-path",
-        default="./models/Qwen2.5-0.5B-Instruct-with-audio-tokens",
+        default="./Qwen2.5-0.5B-Instruct-with-audio-tokens",
         help="Model path",
     )
     parser.add_argument(
